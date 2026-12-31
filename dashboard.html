@@ -1,0 +1,90 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Order dashboard</title><style>
+:root{--red:#a81c1c;--leaf:#2f7d3a;--ink:#282422;--gold:#f4b93e}
+*{box-sizing:border-box}body{margin:0;background:#fff8ec;color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+header{background:var(--red);color:#fff;padding:14px}h1{margin:0;font-size:1.4rem}
+.tools{position:sticky;top:0;background:#fff8ec;padding:10px 14px;z-index:1}
+nav{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:8px}
+button,input{font:inherit;min-height:44px;border-radius:10px;border:2px solid #e8d6b8;background:#fff;color:inherit}
+button{cursor:pointer;font-weight:700}nav [aria-pressed=true]{background:var(--ink);color:#fff}input{width:100%;padding:0 12px}
+#msg{margin:6px 0 0;font-size:.9rem}
+main{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;padding:0 14px 30px}
+article{background:#fff;border:2px solid #efdfc3;border-radius:16px;padding:12px}
+article h2{display:flex;justify-content:space-between;margin:0;font-size:1.3rem}
+ul{padding-left:20px;text-transform:capitalize;font-size:1.1rem}
+.check{display:flex;gap:10px;align-items:center;min-height:48px;font-weight:700;background:#eaf4e6;border-radius:10px;padding:0 12px;cursor:pointer}
+.check input{width:24px;min-height:24px;accent-color:var(--leaf)}
+.undo{width:100%;margin-top:6px}
+</style></head><body>
+<header><h1>Food counter orders</h1></header>
+<div class="tools"><nav id="tabs"></nav><input id="q" type="search" placeholder="Search order no, name or mobile" aria-label="Search orders"><p id="msg" role="status">Loading orders…</p></div>
+<main id="list"></main>
+<script>
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbx9DCd6huIKDtoCHUIC4gZEemx3FSgfxEDBbSF_2oTaKsZnPvXX8VazzULQFZrbnoaU/exec';
+// Set to '' to read orders privately through the script (asks for the PIN)
+const ORDERS_URL = 'https://opensheet.elk.sh/1V_6syxMP68DAScLJbUuAza4BhVVa7tXqXax1WXMvHeA/Order';
+
+const TABS = { New: 'Pending', Completed: 'Completed', Delivered: 'Delivered' };
+let orders = [], tab = 'New', pin = '', busy = false;
+const changed = new Map(); // recent ticks, kept until the feed catches up
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const state = o => changed.get(o['Request ID'])?.status || (TABS[o.Status] ? o.Status : 'New');
+const askPin = () => pin ||= prompt('Staff PIN') || '';
+const post = async body => {
+  const r = await (await fetch(SCRIPT_URL, { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: JSON.stringify({ ...body, pin }) })).json();
+  if (!r.ok) { if (/PIN/.test(r.error)) pin = ''; throw new Error(r.error); }
+  return r;
+};
+function render() {
+  tabs.innerHTML = Object.entries(TABS).map(([k, label]) => `<button data-tab="${k}" aria-pressed="${k === tab}">${label} (${orders.filter(o => state(o) === k).length})</button>`).join('');
+  const s = q.value.trim().toLowerCase();
+  let shown = orders.filter(o => state(o) === tab && `${o['Order No']} ${o.Name} ${o.Mobile}`.toLowerCase().includes(s));
+  if (tab !== 'New') shown = shown.reverse(); // oldest pending first, newest done first
+  list.innerHTML = shown.map(o => {
+    const id = esc(o['Request ID']);
+    const check = tab === 'New' ? ['Completed', 'Mark as completed'] : tab === 'Completed' ? ['Delivered', 'Order delivered'] : null;
+    return `<article><h2><span>${esc(o['Order No'])}</span><span>₹${esc(o.Total)}</span></h2><div><b>${esc(o.Name)}</b>, ${esc(o.Mobile)}<br><small>${esc(o.Time)}</small></div>
+    <ul>${String(o.Items ?? '').split(', ').map(i => `<li>${esc(i)}</li>`).join('')}</ul>${o.Note ? `<p>Note: ${esc(o.Note)}</p>` : ''}
+    ${check ? `<label class="check"><input type="checkbox" data-id="${id}" data-to="${check[0]}">${check[1]}</label>` : '<p>✅ Delivered</p>'}
+    ${tab !== 'New' ? `<button class="undo" data-id="${id}" data-to="${tab === 'Delivered' ? 'Completed' : 'New'}">Move back</button>` : ''}</article>`;
+  }).join('') || `<p>No ${TABS[tab].toLowerCase()} orders.</p>`;
+}
+async function load() {
+  if (busy) return;
+  busy = true;
+  try {
+    let data;
+    if (ORDERS_URL) data = await (await fetch(ORDERS_URL, { cache: 'no-store' })).json();
+    else if (askPin()) data = (await post({ action: 'list' })).orders;
+    if (!Array.isArray(data)) throw new Error('Orders could not be read. Check the tab name or PIN.');
+    orders = data.filter(o => o['Order No'] && o['Request ID']);
+    orders.forEach(o => {
+      const c = changed.get(o['Request ID']);
+      if (c && (c.status === o.Status || Date.now() - c.at > 120000)) changed.delete(o['Request ID']);
+    });
+    msg.textContent = 'Updated ' + new Date().toLocaleTimeString();
+    render();
+  } catch (e) { msg.textContent = 'Not updated: ' + e.message; }
+  busy = false;
+}
+async function move(el) {
+  const { id, to } = el.dataset;
+  if (!askPin()) { render(); return; }
+  el.disabled = true; msg.textContent = 'Saving…';
+  try {
+    await post({ action: 'status', requestId: id, status: to });
+    changed.set(id, { status: to, at: Date.now() });
+    msg.textContent = 'Saved to the sheet.';
+  } catch (e) { msg.textContent = 'Not saved: ' + e.message; }
+  render();
+}
+document.addEventListener('change', e => { if (e.target.dataset.to) move(e.target); });
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.tab) { tab = b.dataset.tab; render(); }
+  else if (b.dataset.to) move(b);
+});
+q.addEventListener('input', render);
+render(); load();
+setInterval(() => { if (!document.hidden && (ORDERS_URL || pin)) load(); }, 15000);
+</script></body></html>
